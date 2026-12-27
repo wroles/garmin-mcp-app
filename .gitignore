@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.tsbuildinfo
+*.mcpb
+.live-capture/
+.DS_Store
+build/
+.dev.vars
+.wrangler/

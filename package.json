@@ -1,0 +1,111 @@
+{
+  "name": "garmin-mcp-app",
+  "version": "0.18.3",
+  "mcpName": "io.github.chenhunghan/garmin-mcp-app",
+  "description": "garmin-mcp-app: your Garmin data in Claude, ChatGPT and any MCP client — daily briefing, training trends, workout planning and interactive charts. Unofficial, not affiliated with Garmin.",
+  "keywords": [
+    "chatgpt",
+    "claude",
+    "garmin",
+    "garmin-connect",
+    "mcp",
+    "mcp-app",
+    "mcp-server",
+    "running",
+    "training"
+  ],
+  "homepage": "https://github.com/chenhunghan/garmin-mcp-app#readme",
+  "bugs": "https://github.com/chenhunghan/garmin-mcp-app/issues",
+  "license": "MIT",
+  "author": "Hung-Han (Henry) Chen",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chenhunghan/garmin-mcp-app.git"
+  },
+  "bin": {
+    "garmin-mcp-app": "dist/index.js"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:check": "tsc --noEmit && tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.worker.json",
+    "start": "node dist/index.js",
+    "dev": "concurrently \"vite build --watch\" \"esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --watch\"",
+    "dev:ui": "vite --config vite.config.dev.ts",
+    "dev:ui:demo": "GARMIN_DEMO=1 vite --config vite.config.dev.ts",
+    "dev:worker": "npm run build && wrangler dev",
+    "lint": "oxlint",
+    "assets:build": "node scripts/assets/build.mjs",
+    "assets:publish": "node scripts/assets/publish.mjs",
+    "fmt": "oxfmt --write src/ packages/",
+    "fmt:check": "oxfmt --check src/ packages/",
+    "pack": "npm run build && mcpb pack . garmin-mcp-app.mcpb",
+    "pack:chatgpt": "npm run build && node scripts/pack-chatgpt-plugin.mjs && node scripts/validate-chatgpt-plugin.mjs",
+    "pack:validate": "mcpb validate manifest.json",
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:dev": "npm run build && wrangler deploy --env dev",
+    "test:lib": "npm test --workspace=packages/garmin-connect",
+    "test:live": "npm run test:live --workspace=packages/garmin-connect",
+    "test": "vitest run",
+    "test:local": "vitest run --config vitest.local.config.ts",
+    "test:worker": "vitest run --config vitest.worker.config.ts",
+    "typecheck:lib": "tsc --noEmit --project packages/garmin-connect/tsconfig.json",
+    "prepare": "prek install || true"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@commitlint/cli": "^20.4.2",
+    "@commitlint/config-conventional": "^20.4.2",
+    "@j178/prek": "^0.3.3",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/core": "^2.6.0",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "@tailwindcss/vite": "^4.2.0",
+    "@types/node": "^22",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@types/react-is": "^19.2.0",
+    "@types/three": "^0.186.0",
+    "@vitejs/plugin-react": "^5.1.4",
+    "ajv": "^8.20.0",
+    "clsx": "^2.1.1",
+    "concurrently": "^9.2.4",
+    "esbuild": "^0.28.2",
+    "msw": "^2.15.0",
+    "oxfmt": "^0.72.0",
+    "oxlint": "^1.49.0",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "recharts": "^3.7.0",
+    "tailwind-merge": "^3.5.0",
+    "tailwindcss": "^4.2.0",
+    "three": "^0.186.1",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.6",
+    "vite-plugin-singlefile": "^2.3.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "cloudflare": {
+    "bindings": {
+      "OAUTH_KV": {
+        "description": "Leave as-is — Cloudflare creates this automatically for sign-in."
+      },
+      "OWNER_PASSPHRASE": {
+        "description": "The only thing you need to enter. Make up a password for this, not your Garmin one (only you know it, best with at least 6 characters). You enter it when you connect an assistant and to open the settings, where you invite your family."
+      }
+    }
+  }
+}

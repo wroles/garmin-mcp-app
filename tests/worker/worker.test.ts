@@ -1,0 +1,936 @@
+/**
+ * The self-hosted Worker end to end in workerd (Miniflare): OAuth with the
+ * owner passphrase, Garmin sign-in (and MFA, wrong account, one-time links)
+ * against a fake Garmin that answers the Worker's outbound requests, the MCP
+ * endpoint through a real MCP client, the settings and household members.
+ * No TOKEN_ENCRYPTION_KEY: the Worker runs on the key it generates.
+ *
+ * Run with `npm run test:worker` (bundles the Worker with wrangler first).
+ */
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { APP_HOST_CAPABILITIES } from "../../src/tools/view.ts";
+import {
+  APP_HTML,
+  Browser,
+  ORIGIN,
+  PASSPHRASE,
+  REDIRECT,
+  accountAsked,
+  exchangeCode,
+  fake,
+  fetchWorker,
+  freshWorker,
+  garminCalls,
+  goesTo,
+  holdProfile,
+  mcpClient,
+  memberConnect,
+  ownerAction,
+  ownerPage,
+  registerClient,
+  startAuthorize,
+  startWorker,
+  stepsOf,
+  stopWorker,
+  type Owner,
+  type ToolResult,
+} from "./harness.ts";
+
+beforeAll(startWorker, 120_000);
+afterAll(stopWorker);
+
+// ── Tests (in order: they share the one vault) ──────
+
+describe("self-hosted Worker", () => {
+  let clientId: string;
+  let accessToken: string;
+
+  it("shows the address to copy for the assistant", async () => {
+    const res = await fetchWorker("/");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    const copy = await fetchWorker("/?for=claude");
+    expect(await copy.text()).toContain(`data-copy="${ORIGIN}/mcp"`);
+  });
+
+  it("rejects MCP requests without a token, pointing at the resource metadata", async () => {
+    const res = await fetchWorker("/mcp", { method: "POST", body: "{}" });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("WWW-Authenticate")).toContain("oauth-protected-resource/mcp");
+  });
+
+  it("refuses a wrong passphrase and doesn't ask for Garmin", async () => {
+    clientId = await registerClient();
+    const { browser } = await startAuthorize(clientId, { as: null });
+    // Whoever owns the return address gets access: its host, not the name it gave
+    expect(browser.html).toContain("Let client.example see your Garmin?");
+    expect(browser.html).not.toContain("Test Client");
+    // Not a chat app's own callback: the page says so
+    expect(browser.html).toContain("We don't know this app");
+    const res = await browser.post("/authorize", { passphrase: "nope" });
+    expect(res.status).toBe(400);
+    expect(browser.html).toContain("password isn&#39;t right");
+    expect(browser.html).not.toContain('name="password"');
+  });
+
+  it("refuses to continue a sign-in from another browser", async () => {
+    const { browser } = await startAuthorize(clientId);
+    browser.cookies.clear();
+    const res = await browser.post("/authorize", { passphrase: PASSPHRASE });
+    expect(res.status).toBe(400);
+    expect(browser.html).toContain("another browser");
+  });
+
+  it("connects with passphrase + Garmin MFA sign-in and redirects with a code", async () => {
+    const { browser, verifier } = await startAuthorize(clientId);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    expect(browser.html).toContain('name="password"');
+    const login = await browser.post("/authorize", {
+      email: "mfa@example.com",
+      password: "pw-1",
+    });
+    // Browsers check form-action at every redirect after a form post, and an app's return page may redirect again
+    expect(login.headers.get("Content-Security-Policy")).toContain("form-action 'self';");
+    expect(browser.html).toContain('name="code"');
+    const res = await browser.post("/authorize", { code: "123456" });
+    expect(res.status).toBe(200);
+    const location = goesTo(browser.html);
+    expect(location.startsWith(REDIRECT)).toBe(true);
+    expect(new URL(location).searchParams.get("state")).toBe("state-1");
+    accessToken = await exchangeCode(clientId, location, verifier);
+  });
+
+  it("serves tools, the app and Garmin data over MCP", async () => {
+    const client = await mcpClient(accessToken);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("get-daily-briefing");
+    const app = await client.readResource({ uri: "ui://garmin-mcp-app/app.html" });
+    expect((app.contents[0] as { text: string }).text).toBe(APP_HTML);
+    const auth = (await client.callTool({ name: "garmin-check-auth" })) as ToolResult;
+    expect(JSON.parse(auth.content[0]!.text)).toEqual({ authenticated: true });
+    const steps = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    expect(steps.isError).toBeFalsy();
+    expect(JSON.parse(steps.content[0]!.text)[0].totalSteps).toBe(9000);
+    expect(steps.structuredContent?.view).toBe("steps");
+    await client.close();
+  });
+
+  it("leaves the view out for Claude Code only", async () => {
+    // What Claude Code sends: its capabilities ride with each request (2026-07-28)
+    const call = async (name: string, clientCapabilities: Record<string, unknown>) => {
+      const res = await fetchWorker("/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": "tools/call",
+          "Mcp-Name": "get-steps",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "get-steps",
+            arguments: { date: "2026-10-01" },
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientInfo": { name, version: "2.1.322" },
+              "io.modelcontextprotocol/clientCapabilities": clientCapabilities,
+            },
+          },
+        }),
+      });
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      const json = text.startsWith("{") ? text : text.slice(text.indexOf("data: ") + 6);
+      return (JSON.parse(json) as { result: ToolResult }).result;
+    };
+
+    const claudeCode = await call("claude-code", { roots: { listChanged: true } });
+    expect(claudeCode.structuredContent).toBeUndefined();
+    expect(JSON.parse(claudeCode.content[0]!.text)[0].totalSteps).toBe(9000);
+
+    // Everyone else keeps it, whether or not they announce the app
+    const other = await call("some-other-client", { roots: { listChanged: true } });
+    expect(other.structuredContent?.view).toBe("steps");
+    const host = await call("claude-ai", APP_HOST_CAPABILITIES);
+    expect(host.structuredContent?.view).toBe("steps");
+  });
+
+  it("a second client connects with the passphrase alone", async () => {
+    const before = garminCalls.length;
+    const id = await registerClient();
+    const { browser, verifier } = await startAuthorize(id);
+    const res = await browser.post("/authorize", { passphrase: PASSPHRASE });
+    expect(res.status).toBe(200);
+    expect(garminCalls.slice(before).filter((c) => c.includes("sso."))).toEqual([]);
+    await exchangeCode(id, goesTo(browser.html), verifier);
+  });
+
+  it("when Garmin's sign-in is gone, tools answer with the app's form and a one-time link", async () => {
+    const client = await mcpClient(accessToken);
+    await client.callTool({ name: "garmin-logout" });
+    const steps = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    expect(steps.isError).toBe(true);
+    expect(steps.structuredContent?.view).toBe("steps");
+    const body = JSON.parse(steps.content[0]!.text) as { code: string; signInUrl: string };
+    expect(body.code).toBe("not_authenticated");
+    expect(body.signInUrl).toMatch(/^http:\/\/localhost\/signin\?t=/);
+
+    // Another account can't take over, and a link offers no switch
+    const intruder = new Browser();
+    await intruder.send(body.signInUrl);
+    const rejected = await intruder.post("/signin", { email: "other@example.com", password: "x" });
+    expect(rejected.status).toBe(403);
+    expect(intruder.html).toContain("That&#39;s another Garmin account");
+    expect(intruder.html).not.toContain('name="switch"');
+
+    // Opening the link (a preview, a reload) doesn't use it up
+    const link = body.signInUrl;
+    expect((await new Browser().send(link)).status).toBe(200);
+    const owner = new Browser();
+    await owner.send(link);
+    const wrong = await owner.post("/signin", { email: "owner@example.com", password: "wrong" });
+    expect(wrong.status).toBe(400);
+    expect(owner.html).toContain("Garmin didn&#39;t accept");
+    const ok = await owner.post("/signin", { email: "owner@example.com", password: "pw-2" });
+    expect(ok.status).toBe(200);
+    expect(owner.html).toContain("Go back to your chat");
+
+    // Signing in used it up
+    expect((await new Browser().send(link)).status).toBe(410);
+
+    const steps2 = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    expect(steps2.isError).toBeFalsy();
+    await client.close();
+  });
+
+  it("signs in through the app with an encrypted password", async () => {
+    const client = await mcpClient(accessToken);
+    await client.callTool({ name: "garmin-logout" });
+    const key = (await client.callTool({ name: "garmin-get-login-key" })) as ToolResult;
+    const publicKey = JSON.parse(key.content[0]!.text).publicKey as string;
+    const der = Uint8Array.from(atob(publicKey), (c) => c.charCodeAt(0));
+    const pub = await crypto.subtle.importKey(
+      "spki",
+      der,
+      { name: "RSA-OAEP", hash: "SHA-256" },
+      false,
+      ["encrypt"],
+    );
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, new TextEncoder().encode("pw-app")),
+    );
+    const login = (await client.callTool({
+      name: "garmin-login",
+      arguments: {
+        email: "owner@example.com",
+        encryptedPassword: btoa(String.fromCharCode(...ct)),
+      },
+    })) as ToolResult;
+    expect(JSON.parse(login.content[0]!.text)).toEqual({ status: "success" });
+    expect(fake.ssoPassword).toBe("pw-app");
+    const auth = (await client.callTool({ name: "garmin-check-auth" })) as ToolResult;
+    expect(JSON.parse(auth.content[0]!.text)).toEqual({ authenticated: true });
+    await client.close();
+  });
+
+  it("lets the app's MFA form take another code after a mistyped one", async () => {
+    const client = await mcpClient(accessToken);
+    await client.callTool({ name: "garmin-logout" });
+    const key = (await client.callTool({ name: "garmin-get-login-key" })) as ToolResult;
+    const publicKey = JSON.parse(key.content[0]!.text).publicKey as string;
+    const pub = await crypto.subtle.importKey(
+      "spki",
+      Uint8Array.from(atob(publicKey), (c) => c.charCodeAt(0)),
+      { name: "RSA-OAEP", hash: "SHA-256" },
+      false,
+      ["encrypt"],
+    );
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, new TextEncoder().encode("pw-mfa")),
+    );
+    const login = (await client.callTool({
+      name: "garmin-login",
+      arguments: { email: "mfa@example.com", encryptedPassword: btoa(String.fromCharCode(...ct)) },
+    })) as ToolResult;
+    expect(JSON.parse(login.content[0]!.text)).toEqual({ status: "needs_mfa" });
+    const wrong = (await client.callTool({
+      name: "garmin-submit-mfa",
+      arguments: { code: "000000" },
+    })) as ToolResult;
+    expect(wrong.content[0]!.text).not.toContain("expired");
+    const right = (await client.callTool({
+      name: "garmin-submit-mfa",
+      arguments: { code: "123456" },
+    })) as ToolResult;
+    expect(right.isError).toBeFalsy();
+    const auth = (await client.callTool({ name: "garmin-check-auth" })) as ToolResult;
+    expect(JSON.parse(auth.content[0]!.text)).toEqual({ authenticated: true });
+    await client.close();
+  });
+
+  it("locks the passphrase after 5 failures, for that client only", async () => {
+    const { browser } = await startAuthorize(clientId, { ip: "198.51.100.7" });
+    for (let i = 0; i < 5; i++) await browser.post("/authorize", { passphrase: "nope" });
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    expect(browser.html).toContain("Too many wrong tries");
+    // The owner, elsewhere, still gets in (another client: a new grant replaces the old one)
+    const owner = await startAuthorize(await registerClient());
+    expect((await owner.browser.post("/authorize", { passphrase: PASSPHRASE })).status).toBe(200);
+    goesTo(owner.browser.html);
+  });
+
+  it("the settings need the password", async () => {
+    const anon = new Browser();
+    await anon.send("/owner");
+    expect(anon.html).toContain('name="passphrase"');
+    expect(anon.html).not.toContain("Family");
+    const wrong = await anon.send("/owner", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ action: "login", passphrase: "nope" }),
+    });
+    expect(wrong.status).toBe(400);
+    // Without a session, actions go nowhere
+    const forged = await anon.send("/owner", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ action: "invite", csrf: "x" }),
+    });
+    expect(forged.status).toBe(303);
+    const owner = await ownerPage();
+    expect(owner.html).toContain("<small>Connected</small>");
+    await owner.send("/owner?see=garmin");
+    expect(owner.html).toContain("As Owner Runner.");
+    await owner.send("/owner");
+    // A wrong form token is ignored
+    const bad = await owner.send("/owner", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ action: "invite", csrf: "wrong" }),
+    });
+    expect(bad.headers.get("Location")).toBe("/owner");
+  });
+
+  let memberToken: string;
+  let inviteCode: string;
+
+  it("a household member joins with an invite and their own Garmin, and sees only their data", async () => {
+    const owner = await ownerPage();
+    const res = await ownerAction(owner, { action: "invite" });
+    expect(res.headers.get("Location")).toMatch(/^\/owner\?invite=/);
+    await owner.send(res.headers.get("Location")!);
+    inviteCode = /\/join\?code=([A-Z0-9]{8})/.exec(owner.html)![1]!;
+    expect(owner.html).toContain("Copy the invitation");
+
+    const join = new Browser();
+    await join.send(`/join?code=${inviteCode}`);
+    expect(join.html).toContain("Owner Runner invited you");
+
+    // A wrong code counts as a failed try
+    const wrong = await memberConnect("member@example.com", "AAAA-BBBB");
+    expect(wrong.res.status).toBe(400);
+    expect(wrong.browser.html).toContain("That code doesn&#39;t work");
+
+    const joined = await memberConnect("member@example.com", inviteCode.toLowerCase());
+    expect(joined.res.status).toBe(200);
+    memberToken = joined.token!;
+    expect(await stepsOf(memberToken)).toBe(5000);
+    expect(await stepsOf(accessToken)).toBe(9000);
+  });
+
+  it("a briefing kept in memory answers only the person it was made for", async () => {
+    for (const [token, account] of [
+      [accessToken, 1],
+      [memberToken, 3],
+    ] as const) {
+      const client = await mcpClient(token);
+      const briefing = (await client.callTool({
+        name: "get-daily-briefing",
+        arguments: { date: "2026-10-01" },
+      })) as ToolResult;
+      await client.close();
+      expect(JSON.parse(briefing.content[0]!.text).lastActivity.name).toBe(`Run of account ${account}`);
+    }
+  });
+
+  it("an invite works once; members reconnect with Garmin alone; strangers can't", async () => {
+    expect((await new Browser().send(`/join?code=${inviteCode}`)).status).toBe(410);
+    const again = await memberConnect("stranger@example.com", inviteCode);
+    expect(again.res.status).toBe(400);
+
+    const back = await memberConnect("member@example.com");
+    expect(back.res.status).toBe(200);
+    expect(await stepsOf(back.token!)).toBe(5000);
+
+    const stranger = await memberConnect("stranger@example.com");
+    expect(stranger.res.status).toBe(403);
+    expect(stranger.browser.html).toContain("You need an invitation");
+
+    // The owner's Garmin account on the member path is the owner
+    const ownerViaGarmin = await memberConnect("owner@example.com");
+    expect(ownerViaGarmin.res.status).toBe(200);
+    expect(await stepsOf(ownerViaGarmin.token!)).toBe(9000);
+  });
+
+  it("a member's expired Garmin sign-in renews through a link to their own vault", async () => {
+    const client = await mcpClient(memberToken);
+    await client.callTool({ name: "garmin-logout" });
+    const steps = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    await client.close();
+    const link = (JSON.parse(steps.content[0]!.text) as { signInUrl: string }).signInUrl;
+    // The owner still has their data
+    expect(await stepsOf(accessToken)).toBe(9000);
+    const wrongAccount = new Browser();
+    await wrongAccount.send(link);
+    expect(
+      (await wrongAccount.post("/signin", { email: "owner@example.com", password: "x" })).status,
+    ).toBe(403);
+    const member = new Browser();
+    await member.send(link);
+    expect(
+      (await member.post("/signin", { email: "member@example.com", password: "x" })).status,
+    ).toBe(200);
+    expect(await stepsOf(memberToken)).toBe(5000);
+
+    // The owner's link: a member's Garmin account can't become the owner's
+    const owner = await mcpClient(accessToken);
+    await owner.callTool({ name: "garmin-logout" });
+    const ownerSteps = (await owner.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    await owner.close();
+    const ownerLink = (JSON.parse(ownerSteps.content[0]!.text) as { signInUrl: string }).signInUrl;
+    const taken = new Browser();
+    await taken.send(ownerLink);
+    expect(
+      (await taken.post("/signin", { email: "member@example.com", password: "x" })).status,
+    ).toBe(403);
+    expect(taken.html).toContain("That Garmin belongs to Member Runner");
+    expect(await stepsOf(memberToken)).toBe(5000);
+    const back = new Browser();
+    await back.send(ownerLink);
+    expect((await back.post("/signin", { email: "owner@example.com", password: "x" })).status).toBe(
+      200,
+    );
+    expect(await stepsOf(accessToken)).toBe(9000);
+  });
+
+  it("removing a member deletes their sign-in and disconnects their apps", async () => {
+    const owner = await ownerPage();
+    const id = await memberId(owner, "Member Runner");
+    await owner.send(`/owner?person=${id}`);
+    expect(owner.html).toContain("Remove Member Runner?");
+    // Asking changes nothing
+    expect(await stepsOf(memberToken)).toBe(5000);
+    await ownerAction(owner, { action: "remove", id });
+    await owner.send("/owner?see=family");
+    expect(owner.html).not.toContain("Member Runner");
+
+    const res = await fetchWorker("/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${memberToken}`,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(res.status).toBe(401);
+    // Joining again needs a new invite, not just one that's open for someone
+    await ownerAction(owner, { action: "invite" });
+    expect((await memberConnect("member@example.com")).res.status).toBe(403);
+    expect(await stepsOf(accessToken)).toBe(9000);
+  });
+
+  it("the owner can switch the server to another Garmin account", async () => {
+    const client = await mcpClient(accessToken);
+    await client.callTool({ name: "garmin-logout" });
+    await client.close();
+    const { browser, verifier } = await startAuthorize(clientId);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    await browser.post("/authorize", { email: "other@example.com", password: "pw-3" });
+    expect(browser.html).toContain('name="switch"');
+    // The password form sent again isn't an answer to this question
+    await browser.post("/authorize", { email: "other@example.com", password: "pw-3" });
+    expect(browser.html).toContain('name="switch"');
+    const res = await browser.post("/authorize", {
+      switch: "yes",
+      account: accountAsked(browser.html),
+    });
+    expect(res.status).toBe(200);
+    const token = await exchangeCode(clientId, goesTo(browser.html), verifier);
+    const client2 = await mcpClient(token);
+    const auth = (await client2.callTool({ name: "garmin-check-auth" })) as ToolResult;
+    expect(JSON.parse(auth.content[0]!.text)).toEqual({ authenticated: true });
+    await client2.close();
+  });
+
+  /** The settings' id for the member shown with this name. */
+  async function memberId(owner: Owner, name: string): Promise<string> {
+    await owner.send("/owner?see=family");
+    return new RegExp(`person=([^"]+)"><span>${name}`).exec(owner.html)![1]!;
+  }
+
+  async function invite(): Promise<string> {
+    const owner = await ownerPage();
+    const res = await ownerAction(owner, { action: "invite" });
+    await owner.send(res.headers.get("Location")!);
+    return /\/join\?code=([A-Z0-9]{8})/.exec(owner.html)![1]!;
+  }
+
+  /** A one-time sign-in link, from a tool call after logging out of Garmin. */
+  async function signInLink(token: string): Promise<string> {
+    const client = await mcpClient(token);
+    await client.callTool({ name: "garmin-logout" });
+    const steps = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    await client.close();
+    return (JSON.parse(steps.content[0]!.text) as { signInUrl: string }).signInUrl;
+  }
+
+  it("a member removed while their sign-in link is in use keeps no Garmin sign-in", async () => {
+    const joined = await memberConnect("guest3@example.com", await invite(), "203.0.113.83");
+    expect(joined.res.status).toBe(200);
+    const link = await signInLink(joined.token!);
+
+    const tab = new Browser("203.0.113.83");
+    await tab.send(link);
+    const hold = holdProfile("guest3@example.com");
+    const signingIn = tab.post("/signin", { email: "guest3@example.com", password: "x" });
+    await hold.waiting(1);
+
+    const owner = await ownerPage();
+    await ownerAction(owner, { action: "remove", id: await memberId(owner, "Guest Three") });
+    await owner.send("/owner?see=family");
+    expect(owner.html).not.toContain("Guest Three");
+    hold.release();
+
+    expect((await signingIn).status).toBe(403);
+  });
+
+  /** A new access token for the owner, who is signed in to Garmin already. */
+  async function ownerToken(): Promise<string> {
+    const { browser, verifier } = await startAuthorize(clientId);
+    const res = await browser.post("/authorize", { passphrase: PASSPHRASE });
+    expect(res.status).toBe(200);
+    return exchangeCode(clientId, goesTo(browser.html), verifier);
+  }
+
+  it("a one-time sign-in link completes one sign-in, even in two tabs at once", async () => {
+    const link = await signInLink(await ownerToken());
+    const tabs = [new Browser("203.0.113.84"), new Browser("203.0.113.85")];
+    for (const tab of tabs) await tab.send(link);
+    const hold = holdProfile("other@example.com");
+    const signingIn = tabs.map((tab) =>
+      tab.post("/signin", { email: "other@example.com", password: "x" }),
+    );
+    await hold.waiting(2);
+    hold.release();
+
+    const statuses = (await Promise.all(signingIn)).map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 410]);
+  });
+
+  it("a sign-in form sent twice at once completes one sign-in", async () => {
+    const link = await signInLink(await ownerToken());
+    const tab = new Browser("203.0.113.86");
+    await tab.send(link);
+    const hold = holdProfile("other@example.com");
+    const sends = [1, 2].map(() =>
+      tab.post("/signin", { email: "other@example.com", password: "x" }),
+    );
+    await hold.waiting(2);
+    hold.release();
+
+    const statuses = (await Promise.all(sends)).map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 410]);
+  });
+
+  it("a sign-in that fails unexpectedly leaves its link usable", async () => {
+    const link = await signInLink(await ownerToken());
+    const failing = new Browser("203.0.113.87");
+    await failing.send(link);
+    fake.oversizedProfileName = true;
+    try {
+      const res = await failing.post("/signin", { email: "other@example.com", password: "x" });
+      expect(res.status).toBeGreaterThanOrEqual(500);
+    } finally {
+      fake.oversizedProfileName = false;
+    }
+
+    const retry = new Browser("203.0.113.88");
+    await retry.send(link);
+    expect(
+      (await retry.post("/signin", { email: "other@example.com", password: "x" })).status,
+    ).toBe(200);
+  });
+
+  it("an invite used by two people at once admits only one", async () => {
+    // The tests above used up the server's Garmin logins for these 15 minutes
+    await freshWorker();
+    const code = await invite();
+    const holds = [holdProfile("guest1@example.com"), holdProfile("guest2@example.com")];
+    const joining = [
+      memberConnect("guest1@example.com", code, "203.0.113.81"),
+      memberConnect("guest2@example.com", code, "203.0.113.82"),
+    ];
+    await Promise.all(holds.map((h) => h.waiting(1)));
+    for (const h of holds) h.release();
+
+    const statuses = (await Promise.all(joining)).map((j) => j.res.status).sort();
+    expect(statuses).toEqual([200, 403]);
+    const owner = await ownerPage();
+    await owner.send("/owner?see=family");
+    expect(["Guest One", "Guest Two"].filter((name) => owner.html.includes(name))).toHaveLength(1);
+  });
+});
+
+describe("whose assistants see the owner's Garmin", () => {
+  beforeAll(() => freshWorker(), 60_000);
+
+  /** The owner connects an assistant, logging in to Garmin with `email` where that's asked. */
+  async function ownerConnect(email = ""): Promise<string> {
+    const id = await registerClient();
+    const { browser, verifier } = await startAuthorize(id);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    if (email) await browser.post("/authorize", { email, password: "x" });
+    if (browser.html.includes('name="switch"')) {
+      await browser.post("/authorize", { switch: "yes", account: accountAsked(browser.html) });
+    }
+    return exchangeCode(id, goesTo(browser.html), verifier);
+  }
+  async function invite(): Promise<string> {
+    const owner = await ownerPage();
+    const res = await ownerAction(owner, { action: "invite" });
+    await owner.send(res.headers.get("Location")!);
+    return /\/join\?code=([A-Z0-9]{8})/.exec(owner.html)![1]!;
+  }
+  const refused = async (token: string) => {
+    const headers = { Authorization: `Bearer ${token}` };
+    return (await fetchWorker("/mcp", { method: "POST", headers, body: "{}" })).status === 401;
+  };
+
+  let owners: string;
+  let members: string;
+
+  it("not those of someone whose Garmin the server had before the owner moved it to their own", async () => {
+    owners = await ownerConnect("member@example.com");
+    const partner = await memberConnect("member@example.com", await invite());
+    expect(await stepsOf(partner.token!)).toBe(5000);
+
+    const client = await mcpClient(owners);
+    await client.callTool({ name: "garmin-logout" });
+    await client.close();
+    const next = await ownerConnect("owner@example.com");
+    expect(await stepsOf(next)).toBe(9000);
+    // The owner's own from before see the new account, as the page said
+    expect(await stepsOf(owners)).toBe(9000);
+
+    expect(await refused(partner.token!)).toBe(true);
+    // No new token either: that's when an assistant asks to be connected again
+    const renewed = await partner.renew!();
+    expect(renewed.status).toBe(400);
+    expect(await renewed.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Their own Garmin is theirs to connect, once they're invited
+    members = (await memberConnect("member@example.com", await invite())).token!;
+    expect(await stepsOf(members)).toBe(5000);
+  });
+
+  it("none after the owner disconnects all; the family's stay", async () => {
+    const own = await memberConnect("owner@example.com");
+    expect(await stepsOf(own.token!)).toBe(9000);
+    const owner = await ownerPage();
+    const res = await ownerAction(owner, { action: "disconnect" });
+    await owner.send(res.headers.get("Location")!);
+    expect(owner.html).toContain("All assistants are disconnected");
+    expect([await refused(owners), await refused(own.token!)]).toEqual([true, true]);
+    expect(await stepsOf(members)).toBe(5000);
+    // Garmin itself is still connected: the password is enough
+    expect(await stepsOf(await ownerConnect())).toBe(9000);
+  });
+});
+
+describe("sign-in limits", () => {
+  /** A fresh server where someone was invited: people who aren't the owner can try too. */
+  async function openServer(): Promise<void> {
+    await freshWorker();
+    await ownerAction(await ownerPage(), { action: "invite" });
+  }
+  beforeAll(openServer, 60_000);
+
+  const logins = () => garminCalls.filter((c) => c === "POST sso.garmin.com/sso/signin").length;
+  /** How many Garmin logins `run` made. */
+  async function loginsDuring(run: () => Promise<unknown>): Promise<number> {
+    const before = logins();
+    await run();
+    return logins() - before;
+  }
+  const guess = (tab: Browser, path: string) =>
+    tab.post(path, { email: "victim@example.com", password: "wrong" });
+  /** A sign-in at the Garmin step without a password or an invite, as anyone can open there. */
+  async function stranger(client: string, ip: string): Promise<Browser> {
+    const { browser } = await startAuthorize(client, { ip, as: "member" });
+    await browser.post("/authorize", { invite: "" });
+    expect(browser.html).toContain('name="password"');
+    return browser;
+  }
+
+  /** A fresh server whose owner signed in and out of Garmin: their one-time link. */
+  async function ownerLink(): Promise<string> {
+    await freshWorker();
+    const id = await registerClient();
+    const { browser, verifier } = await startAuthorize(id);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    await browser.post("/authorize", { email: "owner@example.com", password: "x" });
+    const token = await exchangeCode(id, goesTo(browser.html), verifier);
+    const client = await mcpClient(token);
+    await client.callTool({ name: "garmin-logout" });
+    const steps = (await client.callTool({
+      name: "get-steps",
+      arguments: { date: "2026-10-01" },
+    })) as ToolResult;
+    await client.close();
+    return (JSON.parse(steps.content[0]!.text) as { signInUrl: string }).signInUrl;
+  }
+
+  it("makes 5 Garmin logins per sign-in, also for guesses sent together", async () => {
+    const tab = await stranger(await registerClient(), "203.0.113.101");
+    const made = await loginsDuring(() =>
+      Promise.all(Array.from({ length: 9 }, () => guess(tab, "/authorize"))),
+    );
+    expect(made).toBe(5);
+    // For the right password too
+    expect((await tab.post("/authorize", { email: "x@example.com", password: "x" })).status).toBe(
+      429,
+    );
+  });
+
+  it("a wrong password answered late doesn't undo a step made meanwhile", async () => {
+    const tab = await stranger(await registerClient(), "203.0.113.106");
+    const hold = holdProfile("wrong:mfa@example.com");
+    const late = tab.post("/authorize", { email: "mfa@example.com", password: "wrong" });
+    await hold.waiting(1);
+    await tab.post("/authorize", { email: "mfa@example.com", password: "x" });
+    expect(tab.html).toContain('name="code"');
+    hold.release();
+    await late;
+    // The late answer's page is the step the sign-in is at
+    expect(tab.html).toContain('name="code"');
+    // A password form sent again now isn't a wrong code
+    const before = garminCalls.length;
+    const stale = await tab.post("/authorize", { email: "mfa@example.com", password: "x" });
+    expect(stale.status).toBe(200);
+    expect(tab.html).toContain('name="code"');
+    expect(garminCalls.length).toBe(before);
+    // The code gets past Garmin; without an invite this account can't join
+    expect((await tab.post("/authorize", { code: "123456" })).status).toBe(403);
+  });
+
+  it("an account refused late doesn't end a sign-in that got further meanwhile", async () => {
+    const tab = await stranger(await registerClient(), "203.0.113.108");
+    const hold = holdProfile("stranger@example.com");
+    const late = tab.post("/authorize", { email: "stranger@example.com", password: "x" });
+    await hold.waiting(1);
+    await tab.post("/authorize", { email: "mfa@example.com", password: "x" });
+    expect(tab.html).toContain('name="code"');
+    hold.release();
+    await late;
+    expect(tab.html).toContain('name="code"');
+    // Still there: the code gets past Garmin, and this account can't join either
+    expect((await tab.post("/authorize", { code: "123456" })).status).toBe(403);
+    expect(tab.html).toContain("You need an invitation");
+  });
+
+  it("an old copy of the switch page can't approve the account signed in with since", async () => {
+    await freshWorker();
+    const id = await registerClient();
+    const first = await startAuthorize(id);
+    await first.browser.post("/authorize", { passphrase: PASSPHRASE });
+    await first.browser.post("/authorize", { email: "owner@example.com", password: "x" });
+    const token = await exchangeCode(id, goesTo(first.browser.html), first.verifier);
+    const client = await mcpClient(token);
+    await client.callTool({ name: "garmin-logout" });
+    await client.close();
+
+    const { browser } = await startAuthorize(id);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    await browser.post("/authorize", { email: "other@example.com", password: "x" });
+    const old = accountAsked(browser.html);
+    await browser.post("/authorize", { switch: "no", account: old });
+    await browser.post("/authorize", { email: "stranger@example.com", password: "x" });
+    await browser.post("/authorize", { switch: "yes", account: old });
+    expect(accountAsked(browser.html)).not.toBe(old);
+    await browser.post("/authorize", { switch: "yes", account: accountAsked(browser.html) });
+    goesTo(browser.html);
+  });
+
+  it("makes 5 Garmin logins per one-time link, however many tabs open it", async () => {
+    const link = await ownerLink();
+    const tabs = ["203.0.113.102", "203.0.113.103", "203.0.113.104"].map((ip) => new Browser(ip));
+    for (const tab of tabs) await tab.send(link);
+    const made = await loginsDuring(async () => {
+      for (let i = 0; i < 3; i++) await Promise.all(tabs.map((tab) => guess(tab, "/signin")));
+    });
+    expect(made).toBe(5);
+    const another = new Browser("203.0.113.105");
+    await another.send(link);
+    expect((await guess(another, "/signin")).status).toBe(429);
+  });
+
+  it("a wrong password answered after the sign-in finished says it's over", async () => {
+    await freshWorker();
+    const { browser } = await startAuthorize(await registerClient());
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    const hold = holdProfile("wrong:owner@example.com");
+    const late = browser.post("/authorize", { email: "owner@example.com", password: "wrong" });
+    await hold.waiting(1);
+    await browser.post("/authorize", { email: "owner@example.com", password: "x" });
+    goesTo(browser.html);
+    hold.release();
+    await late;
+    expect(browser.html).toContain("Please start again");
+    expect(browser.html).not.toContain('name="password"');
+  });
+
+  it("a click too many doesn't take the link from the login still running", async () => {
+    const link = await ownerLink();
+    const tab = new Browser("203.0.113.107");
+    await tab.send(link);
+    for (let i = 0; i < 4; i++) await guess(tab, "/signin");
+    const hold = holdProfile("owner@example.com");
+    const fifth = tab.post("/signin", { email: "owner@example.com", password: "x" });
+    await hold.waiting(1);
+    expect((await guess(tab, "/signin")).status).toBe(429);
+    hold.release();
+    expect((await fifth).status).toBe(200);
+  });
+
+  it("stops strangers' Garmin logins from many addresses, but not the owner's", async () => {
+    await openServer();
+    const id = await registerClient();
+    const made = await loginsDuring(async () => {
+      for (let i = 0; i < 6; i++) {
+        const tab = await stranger(id, `203.0.113.${110 + i}`);
+        let last!: Response;
+        for (let j = 0; j < 5; j++) last = await guess(tab, "/authorize");
+        if (i < 4) continue;
+        expect(last.status).toBe(429);
+        expect(Number(last.headers.get("Retry-After"))).toBeGreaterThan(0);
+        expect(tab.html).toContain("There were too many logins here lately");
+      }
+    });
+    expect(made).toBe(20);
+    const { browser } = await startAuthorize(id);
+    await browser.post("/authorize", { passphrase: PASSPHRASE });
+    await browser.post("/authorize", { email: "owner@example.com", password: "x" });
+    goesTo(browser.html);
+  });
+
+  it("counts a visit before fetching the client's metadata URL", async () => {
+    const fetched = () => garminCalls.filter((c) => c.includes("metadata.example")).length;
+    const visit = (n: number) =>
+      new Browser("203.0.113.120").send(
+        `/authorize?${new URLSearchParams({
+          response_type: "code",
+          client_id: `https://metadata.example/client-${n}.json`,
+          redirect_uri: REDIRECT,
+          code_challenge: "x".repeat(43),
+          code_challenge_method: "S256",
+        })}`,
+      );
+    for (let n = 0; n < 25; n++) await visit(n);
+    expect(fetched()).toBe(20);
+  });
+
+  it("answers a bad request itself instead of redirecting to any registered address", async () => {
+    const register = async (redirect: string, ip: string) => {
+      const res = await fetchWorker("/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+        body: JSON.stringify({
+          client_name: "x",
+          redirect_uris: [redirect],
+          token_endpoint_auth_method: "none",
+        }),
+      });
+      return ((await res.json()) as { client_id: string }).client_id;
+    };
+    const bad = async (redirect: string, ip: string) =>
+      new Browser(ip).send(
+        `/authorize?${new URLSearchParams({
+          response_type: "code",
+          client_id: await register(redirect, ip),
+          redirect_uri: redirect,
+          // PKCE is missing
+        })}`,
+      );
+    const elsewhere = await bad(REDIRECT, "203.0.113.121");
+    expect(elsewhere.status).toBe(400);
+    expect(elsewhere.headers.get("Location")).toBeNull();
+    // Not the callback the sign-in page would call known
+    const almost = await bad("https://claude.ai/api/mcp/auth_callback?to=x", "203.0.113.123");
+    expect(almost.status).toBe(400);
+    for (const local of ["http://127.0.0.2:8765/callback", "https://localhost:8765/callback"]) {
+      expect((await bad(local, "203.0.113.124")).headers.get("Location"), local).toContain(local);
+    }
+    const claude = await bad("https://claude.ai/api/mcp/auth_callback", "203.0.113.122");
+    expect(claude.status).toBe(302);
+    expect(claude.headers.get("Location")).toContain("https://claude.ai/api/mcp/auth_callback?");
+  });
+
+  it("limits client registrations, per address and in all", async () => {
+    await freshWorker();
+    const register = async (ip: string, times: number) => {
+      const statuses: number[] = [];
+      for (let i = 0; i < times; i++) {
+        const res = await fetchWorker("/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip },
+          body: JSON.stringify({ client_name: "Spam", redirect_uris: [REDIRECT] }),
+        });
+        statuses.push(res.status);
+      }
+      return statuses;
+    };
+    expect(await register("192.0.2.9", 11)).toEqual([...Array(10).fill(201), 429]);
+    expect(await register("192.0.2.10", 6)).toEqual([...Array(5).fill(201), 429]);
+  });
+
+  it("answers a post that isn't a form", async () => {
+    for (const path of ["/authorize", "/signin", "/owner"]) {
+      const res = await fetchWorker(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(res.status, path).toBe(400);
+    }
+  });
+
+  it("moves plain HTTP to HTTPS", async () => {
+    const res = await fetchWorker("http://garmin.example.workers.dev/owner?x=1");
+    expect(res.status).toBe(308);
+    expect(res.headers.get("Location")).toBe("https://garmin.example.workers.dev/owner?x=1");
+  });
+});
